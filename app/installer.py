@@ -40,6 +40,47 @@ SETUP_SIGNATURES = (
 
 CREATE_NO_WINDOW = 0x08000000
 
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+class SHELLEXECUTEINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wt.HWND),
+        ("lpVerb", wt.LPCWSTR), ("lpFile", wt.LPCWSTR), ("lpParameters", wt.LPCWSTR),
+        ("lpDirectory", wt.LPCWSTR), ("nShow", ctypes.c_int), ("hInstApp", wt.HINSTANCE),
+        ("lpIDList", ctypes.c_void_p), ("lpClass", wt.LPCWSTR), ("hkeyClass", ctypes.c_void_p),
+        ("dwHotKey", wt.DWORD), ("hIcon", wt.HANDLE), ("hProcess", wt.HANDLE),
+    ]
+
+
+def is_elevated():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def run_elevated_wait(cmdline, workdir, timeout=1800):
+    """Run a command as administrator (one UAC prompt) and wait for its exit code."""
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x00000040
+    info.lpVerb = "runas"
+    info.lpFile = "cmd.exe"
+    info.lpParameters = f'/c "{cmdline}"'
+    info.lpDirectory = workdir
+    info.nShow = 1
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        error = ctypes.get_last_error()
+        raise OSError(f"elevation failed: {ctypes.WinError(error)}")
+    wait_ms = 0 if timeout is None else int(timeout * 1000)
+    kernel32.WaitForSingleObject(info.hProcess, wait_ms)
+    code = wt.DWORD()
+    kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+    kernel32.CloseHandle(info.hProcess)
+    return int(code.value)
+
 
 def human_size(num):
     for unit in ("B", "KB", "MB", "GB"):
@@ -133,6 +174,104 @@ def find_tool(explicit_paths, exe_name):
         if os.path.isfile(path):
             return path
     return shutil.which(exe_name)
+
+
+def asset_path(name):
+    """Resolve a bundled file from the source tree or a PyInstaller build."""
+    frozen = getattr(sys, "_MEIPASS", None)
+    if frozen:
+        candidate = os.path.join(frozen, "assets", name)
+        if os.path.isfile(candidate):
+            return candidate
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(here, "assets", name)
+
+
+def aria2_path():
+    bundled = asset_path("aria2c.exe")
+    if os.path.isfile(bundled):
+        return bundled
+    return shutil.which("aria2c") or ""
+
+
+def package_root(folder):
+    entries = [e for e in os.scandir(folder)]
+    if len(entries) == 1 and entries[0].is_dir():
+        return entries[0].path
+    return folder
+
+
+def download_torrent(torrent, dest_dir, on_log=None, on_progress=None,
+                     idle_timeout=900, max_seconds=6 * 3600):
+    """Pull a .torrent with the bundled aria2 client, reporting percent done."""
+    on_log = on_log or (lambda _m: None)
+    on_progress = on_progress or (lambda done, total: None)
+    client = aria2_path()
+    if not client:
+        raise RuntimeError("aria2c is missing from the package")
+    os.makedirs(dest_dir, exist_ok=True)
+    command = [
+        client,
+        "--torrent-file", os.path.abspath(torrent),
+        "--dir", os.path.abspath(dest_dir),
+        "--seed-time=0",
+        "--continue=true",
+        "--file-allocation=none",
+        "--max-connection-per-server=8",
+        "--bt-stop-timeout=300",
+        "--summary-interval=5",
+        "--console-log-level=notice",
+        "--show-console-readout=true",
+        "--download-result=hide",
+        "--auto-file-renaming=false",
+    ]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding="utf-8", errors="replace",
+                               creationflags=CREATE_NO_WINDOW)
+    started = time.time()
+    last_change = time.time()
+    last_percent = -1
+    last_logged = 0
+    try:
+        for line in process.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            percent = None
+            marker = line.find("(")
+            if "%" in line:
+                chunk = line[: line.find("%")]
+                digits = ""
+                for ch in reversed(chunk):
+                    if ch.isdigit():
+                        digits = ch + digits
+                    else:
+                        break
+                if digits:
+                    percent = int(digits)
+            if percent is not None and percent != last_percent:
+                last_percent = percent
+                last_change = time.time()
+                on_progress(percent / 100.0, 1.0)
+            if "ERR" in line or "error" in line.lower():
+                on_log(line[:160])
+            if time.time() - last_logged > 20:
+                last_logged = time.time()
+                if last_percent >= 0:
+                    on_log(f"torrent {last_percent}% ({int(time.time() - started)}s)")
+            if time.time() - started > max_seconds:
+                raise RuntimeError("torrent download ran past the time limit")
+            if last_percent >= 0 and time.time() - last_change > idle_timeout:
+                raise RuntimeError("torrent stalled - no peers responding")
+        process.wait(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+    if process.returncode not in (0, None):
+        raise RuntimeError(f"aria2 exited with {process.returncode}")
+    on_progress(1.0, 1.0)
+    on_log("torrent finished")
+    return dest_dir
 
 
 def find_setup(root):
@@ -270,8 +409,20 @@ def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, paylo
     try:
         code = run_hidden(cmdline, timeout=timeout, workdir=workdir or game_dir)
     except OSError as exc:
-        on_log(f"hidden launch failed: {exc}", "warn")
-        return {"ran": False, "kind": kind, "code": None, "mode": "failed"}
+        if getattr(exc, "winerror", None) == 740 or "requires elevation" in str(exc):
+            if is_elevated():
+                on_log("elevated session but the installer still refused", "warn")
+                return {"ran": False, "kind": kind, "code": None, "mode": "failed"}
+            on_log("installer needs admin - one Windows prompt, then it runs hidden", "warn")
+            try:
+                code = run_elevated_wait(f'""{setup}"" {args}', workdir or game_dir,
+                                         timeout=1800)
+            except OSError as inner:
+                on_log(f"elevated launch failed: {inner}", "warn")
+                return {"ran": False, "kind": kind, "code": None, "mode": "failed"}
+        else:
+            on_log(f"hidden launch failed: {exc}", "warn")
+            return {"ran": False, "kind": kind, "code": None, "mode": "failed"}
     elapsed = time.time() - started
     on_log(f"installer exited with code {code} after {elapsed:.0f}s")
 

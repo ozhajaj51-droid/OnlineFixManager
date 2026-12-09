@@ -748,10 +748,21 @@ class App(tk.Tk):
 
     def _install_worker(self, archive_path, game_name):
         try:
-            self.queue.put(("progress", 0.12, "unpacking package"))
             work = os.path.join(config.WORK_DIR, str(time.time_ns()))
             os.makedirs(work, exist_ok=True)
-            installer.extract(archive_path, work, on_log=self.log)
+            is_torrent = archive_path.lower().endswith(".torrent")
+            if is_torrent:
+                self.queue.put(("progress", 0.05, "torrent: looking for peers"))
+                installer.download_torrent(
+                    archive_path, work, on_log=self.log,
+                    on_progress=lambda done, total: self.queue.put(
+                        ("progress", max(0.05, done * 0.45),
+                         f"torrent {int(done * 100)}%")))
+                package = installer.package_root(work)
+            else:
+                self.queue.put(("progress", 0.12, "unpacking package"))
+                installer.extract(archive_path, work, on_log=self.log)
+                package = work
 
             game_dir = self.current_install_dir()
             if not game_dir and game_name:
@@ -770,19 +781,32 @@ class App(tk.Tk):
                     config.save(self.cfg)
                     self.queue.put(("installs", found))
             if not game_dir:
-                raise RuntimeError(
-                    "the game is not on this machine yet. Install it once, or pick its folder "
-                    "with BROWSE, then press INSTALL again.")
+                if not is_torrent:
+                    raise RuntimeError(
+                        "the game is not on this machine yet. Install it once, or pick its "
+                        "folder with BROWSE, then press INSTALL again.")
+                safe = "".join(ch for ch in (game_name or "game") if ch not in '\\/:*?"<>|')
+                game_dir = os.path.join(config.APP_DIR, "games", safe.strip() or "game")
+                os.makedirs(game_dir, exist_ok=True)
+                self.log(f"no installed copy found - building the game in {game_dir}", "ok")
+                self.path_var.set(game_dir)
+                self.cfg["last_install_dir"] = game_dir
+                config.save(self.cfg)
 
-            self.queue.put(("progress", 0.45, "copying files into the game folder"))
-            setup = installer.find_setup(work)
-            copied = installer.copy_tree(work, game_dir, on_log=self.log,
-                                         skip_paths=[setup] if setup else [])
+            setup = installer.find_setup(package)
+            if setup and is_torrent:
+                self.log("repack installer found - it unpacks straight into the game folder")
+                copied = 0
+            else:
+                self.queue.put(("progress", 0.55, "copying files into the game folder"))
+                copied = installer.copy_tree(package, game_dir, on_log=self.log,
+                                             skip_paths=[setup] if setup else [])
 
-            self.queue.put(("progress", 0.7, "installing quietly"))
+            self.queue.put(("progress", 0.75, "installing quietly"))
             if setup and self.cfg.get("ghost_install", True):
                 info = installer.ghost_install(setup, game_dir, on_log=self.log,
-                                               workdir=game_dir, payload_copied=copied)
+                                               workdir=package, payload_copied=copied,
+                                               timeout=3600)
                 self.log(f"install mode: {info['mode']} ({info['kind']})",
                          "ok" if info["ran"] or copied else "warn")
             elif setup:

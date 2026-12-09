@@ -1,4 +1,4 @@
-# OnlineFix Manager 2.1.0
+# OnlineFix Manager 2.2.0
 
 [![release](https://img.shields.io/github/v/release/ozhajaj51-droid/OnlineFixManager?color=43a51f)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases/latest)
 [![download](https://img.shields.io/github/downloads/ozhajaj51-droid/OnlineFixManager/total?color=4aa8e0)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases)
@@ -47,6 +47,22 @@ The build carries its own version and the repo it came from. On start it asks
   **UPDATE x.y.z** button and the log says why.
 
 SETTINGS has the two switches: `check_updates` and `auto_install_updates`.
+
+## Torrents are the real payload
+
+Every freetp mirror turns out to be a `.torrent` (Pioneer/FitGirl style repacks), not
+a zip. So the app ships a torrent engine:
+
+- `assets/aria2c.exe` (aria2 1.37, bundled) is used headless - no client to install;
+- the gate's `.torrent` is fed straight to it, percent progress parsed from stdout,
+  stalled swarms abort after 15 idle minutes;
+- when the repack lands, its `setup.exe` is recognised (Inno Setup in practice) and
+  run with `/VERYSILENT /DIR="<game folder>"`;
+- repacks that demand administrator rights trigger **one** Windows UAC prompt and
+  then run invisible - everything after that is unattended.
+
+If no game folder is known the app creates one under
+`%APPDATA%\OnlineFixTool\games\<title>` and installs there.
 
 ## One click, start to finish
 
