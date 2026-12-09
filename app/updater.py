@@ -23,8 +23,8 @@ def parse_version(text):
     return tuple(parts[:3])
 
 
-def is_newer(candidate, current=VERSION):
-    return parse_version(candidate) > parse_version(current)
+def is_newer(candidate, current=None):
+    return parse_version(candidate) > parse_version(current or VERSION)
 
 
 def check(timeout=12):
