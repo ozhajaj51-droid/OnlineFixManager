@@ -160,6 +160,32 @@ class Client:
         return GamePage(title=raw_title, name=name, url=url, cover=cover,
                         description=desc, candidates=candidates)
 
+    def mirror_file_info(self, url):
+        """Read the file name/type/size the gate page advertises, before any captcha."""
+        try:
+            html = self._get(url).text
+        except Exception:  # noqa: BLE001 - metadata is optional
+            return {}
+        name = re.search(r'(?is)\u0418\u043c\u044f:?</b><span>([^<]{2,120})', html)
+        kind = re.search(r'(?is)\u0422\u0438\u043f:?</b><span>([^<]{2,40})', html)
+        size = re.search(r'(?is)\u0420\u0430\u0437\u043c\u0435\u0440:?</b><span>([^<]{2,24})', html)
+        raw_size = size.group(1) if size else ""
+        bytes_guess = 0
+        match = re.search(r'([\d.,]+)\s*([KMG]?)[Bb]', raw_size)
+        if match:
+            try:
+                value = float(match.group(1).replace(",", "."))
+                unit = match.group(2).upper()
+                bytes_guess = int(value * (1024 ** {"": 0, "K": 1, "M": 2, "G": 3}[unit]))
+            except ValueError:
+                bytes_guess = 0
+        return {
+            "name": (name.group(1).strip() if name else ""),
+            "type": (kind.group(1).strip() if kind else ""),
+            "size_text": raw_size.strip(),
+            "size": bytes_guess,
+        }
+
     def probe(self, url):
         """Return (resolved_url, content_type, content_length) or raise."""
         try:

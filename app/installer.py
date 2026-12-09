@@ -61,14 +61,14 @@ def is_elevated():
         return False
 
 
-def run_elevated_wait(cmdline, workdir, timeout=1800):
-    """Run a command as administrator (one UAC prompt) and wait for its exit code."""
+def run_elevated_wait(exe, args, workdir, timeout=1800):
+    """Run an installer as administrator (one UAC prompt) and wait for its exit code."""
     info = SHELLEXECUTEINFOW()
     info.cbSize = ctypes.sizeof(info)
     info.fMask = 0x00000040
     info.lpVerb = "runas"
     info.lpFile = "cmd.exe"
-    info.lpParameters = f'/c "{cmdline}"'
+    info.lpParameters = f'/c ""{exe}" {args}"'
     info.lpDirectory = workdir
     info.nShow = 1
     if not shell32.ShellExecuteExW(ctypes.byref(info)):
@@ -415,8 +415,7 @@ def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, paylo
                 return {"ran": False, "kind": kind, "code": None, "mode": "failed"}
             on_log("installer needs admin - one Windows prompt, then it runs hidden", "warn")
             try:
-                code = run_elevated_wait(f'""{setup}"" {args}', workdir or game_dir,
-                                         timeout=1800)
+                code = run_elevated_wait(setup, args, workdir or game_dir, timeout=1800)
             except OSError as inner:
                 on_log(f"elevated launch failed: {inner}", "warn")
                 return {"ran": False, "kind": kind, "code": None, "mode": "failed"}

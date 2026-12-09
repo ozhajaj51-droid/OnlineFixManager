@@ -1,4 +1,4 @@
-# OnlineFix Manager 2.2.0
+# OnlineFix Manager 2.3.0
 
 [![release](https://img.shields.io/github/v/release/ozhajaj51-droid/OnlineFixManager?color=43a51f)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases/latest)
 [![download](https://img.shields.io/github/downloads/ozhajaj51-droid/OnlineFixManager/total?color=4aa8e0)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases)
@@ -47,6 +47,23 @@ The build carries its own version and the repo it came from. On start it asks
   **UPDATE x.y.z** button and the log says why.
 
 SETTINGS has the two switches: `check_updates` and `auto_install_updates`.
+
+## Fix package first, repack only as a last resort
+
+Each freetp article carries two kinds of mirror:
+
+| mirror | what it is | size |
+|---|---|---|
+| `...Multiplayer-Fix-Online....exe` | the actual online fix | 1-3 MB |
+| `....torrent` | full game repack | 0.5-30 GB |
+
+The app reads the file name/type/size off each mirror's gate page before touching
+anything and picks the **smallest non-torrent package** - so it applies the fix to
+the game you already have instead of dragging a whole repack down the wire. The
+torrent is only used when a page truly has no separate fix.
+
+Fix .exe packages are recognised as Inno/NSIS self-installers and run with
+`/VERYSILENT /DIR="<game folder>"`; the repack path stays as the fallback.
 
 ## Torrents are the real payload
 

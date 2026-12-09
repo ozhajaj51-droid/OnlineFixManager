@@ -667,6 +667,7 @@ class App(tk.Tk):
             page = self.detail or self.client.article(self.selected["url"])
             chosen = None
             gated = []
+            fixes = []
             for candidate in page.candidates:
                 if candidate.kind == "host":
                     gated.append(candidate)
@@ -682,33 +683,57 @@ class App(tk.Tk):
                     chosen = (candidate, final, length)
                     break
                 gated.append(candidate)
-                self.log(f"mirror gated: {candidate.label}", "warn")
+
+            gate_url = ""
             if not chosen:
-                gate_url = gated[0].url if gated else page.url
-                self.log("mirror is captcha-gated - pulling it through a hidden browser", "warn")
-                self.queue.put(("progress", 0.05, "clearing the site gate"))
-                try:
-                    local = fetcher.fetch_gated(
-                        gate_url, self.cfg["download_dir"],
-                        on_log=self.log,
-                        on_progress=lambda done, total: self.queue.put(
-                            ("progress", (done / total) if total else 0.0,
-                             f"gateway download  {installer.human_size(done)}")))
-                except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError(
-                        f"the site gate refused the download ({exc}). "
-                        "Use LOCAL with a package you already saved.") from exc
-                self._install_worker(local, page.name)
+                self.log("picking the online-fix package, not the repack torrent")
+                for candidate in gated:
+                    if candidate.kind != "getfile":
+                        continue
+                    info = self.client.mirror_file_info(candidate.url)
+                    name = (info.get("name") or "").lower()
+                    ftype = (info.get("type") or "").lower()
+                    if "torrent" in ftype or name.endswith(".torrent"):
+                        self.log(f"skipped repack mirror: {info.get('name') or candidate.url}")
+                        continue
+                    self.log(f"fix mirror: {info.get('name')} "
+                             f"({info.get('size_text') or '?'})", "ok")
+                    fixes.append((info.get("size") or 10 ** 12, candidate, info))
+                fixes.sort(key=lambda item: item[0])
+                if fixes:
+                    gate_url = fixes[0][1].url
+                elif gated:
+                    self.log("no separate fix on this page - falling back to the repack", "warn")
+                    gate_url = gated[0].url
+
+            if chosen:
+                candidate, final, length = chosen
+                self.log(f"mirror: {candidate.label} ({installer.human_size(length)})", "ok")
+                path = installer.download(
+                    final, self.cfg["download_dir"],
+                    on_progress=lambda done, total: self.queue.put(
+                        ("progress", (done / total) if total else 0.0,
+                         f"{installer.human_size(done)} / "
+                         f"{installer.human_size(total) if total else '?'}")),
+                    on_log=self.log, referer=page.url)
+                self._install_worker(path, page.name)
                 return
-            candidate, final, length = chosen
-            self.log(f"mirror: {candidate.label} ({installer.human_size(length)})", "ok")
-            path = installer.download(
-                final, self.cfg["download_dir"],
-                on_progress=lambda done, total: self.queue.put(
-                    ("progress", (done / total) if total else 0.0,
-                     f"{installer.human_size(done)} / {installer.human_size(total) if total else '?'}")),
-                on_log=self.log, referer=page.url)
-            self._install_worker(path, page.name)
+
+            if not gate_url:
+                gate_url = page.url
+            self.queue.put(("progress", 0.05, "clearing the site gate"))
+            try:
+                local = fetcher.fetch_gated(
+                    gate_url, self.cfg["download_dir"],
+                    on_log=self.log,
+                    on_progress=lambda done, total: self.queue.put(
+                        ("progress", 0.3 if not total else min(0.35, done / total * 0.35),
+                         f"gateway download  {installer.human_size(done)}")))
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"the site gate refused the download ({exc}). "
+                    "Use LOCAL with a package you already saved.") from exc
+            self._install_worker(local, page.name)
         except Exception as exc:  # noqa: BLE001
             self.queue.put(("error", str(exc)))
             self.queue.put(("busy", False))
@@ -751,7 +776,13 @@ class App(tk.Tk):
             work = os.path.join(config.WORK_DIR, str(time.time_ns()))
             os.makedirs(work, exist_ok=True)
             is_torrent = archive_path.lower().endswith(".torrent")
-            if is_torrent:
+            is_fix_exe = (archive_path.lower().endswith(".exe")
+                          and installer.detect_setup_type(archive_path) != "unknown")
+            if is_fix_exe:
+                self.log(f"fix installer: {os.path.basename(archive_path)} "
+                         f"[{installer.detect_setup_type(archive_path)}]")
+                package = os.path.dirname(archive_path)
+            elif is_torrent:
                 self.queue.put(("progress", 0.05, "torrent: looking for peers"))
                 installer.download_torrent(
                     archive_path, work, on_log=self.log,
@@ -793,8 +824,8 @@ class App(tk.Tk):
                 self.cfg["last_install_dir"] = game_dir
                 config.save(self.cfg)
 
-            setup = installer.find_setup(package)
-            if setup and is_torrent:
+            setup = archive_path if is_fix_exe else installer.find_setup(package)
+            if setup and (is_torrent or is_fix_exe):
                 self.log("repack installer found - it unpacks straight into the game folder")
                 copied = 0
             else:
@@ -806,7 +837,7 @@ class App(tk.Tk):
             if setup and self.cfg.get("ghost_install", True):
                 info = installer.ghost_install(setup, game_dir, on_log=self.log,
                                                workdir=package, payload_copied=copied,
-                                               timeout=3600)
+                                               timeout=3600 if is_torrent else 600)
                 self.log(f"install mode: {info['mode']} ({info['kind']})",
                          "ok" if info["ran"] or copied else "warn")
             elif setup:
