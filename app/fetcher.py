@@ -165,6 +165,25 @@ def _attempt(getfile_url, dest_dir, profile, on_log, wait_seconds):
         raise
 
 
+def _kill_profile(profile):
+    """Kill only the browser processes that belong to one of our profiles."""
+    if not profile:
+        return
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe'\" | "
+        "Where-Object { $_.CommandLine -like '*" + profile.replace("'", "''") + "*' } | "
+        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    )
+    for exe in ("powershell", "pwsh"):
+        try:
+            subprocess.run([exe, "-NoProfile", "-WindowStyle", "Hidden", "-Command", script],
+                           timeout=25, creationflags=CREATE_NO_WINDOW,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except Exception:  # noqa: BLE001
+            continue
+
+
 def _kill(process):
     try:
         process.terminate()
@@ -192,24 +211,33 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
     os.makedirs(PROFILE_DIR, exist_ok=True)
 
     driver = process = None
-    for attempt, profile in enumerate((PROFILE_DIR, os.path.join(config.CACHE_DIR, "browser", f"tmp{int(time.time())}")), start=1):
+    profiles = (os.path.join(config.CACHE_DIR, "browser", f"tmp{int(time.time())}"), PROFILE_DIR)
+    for attempt, profile in enumerate(profiles, start=1):
         on_log(f"opening the mirror gate (attempt {attempt}, hidden browser)")
-        driver, process = _attempt(getfile_url, dest_dir, profile, on_log,
-                                   wait_seconds=140 if attempt == 1 else 120)
+        try:
+            driver, process = _attempt(getfile_url, dest_dir, profile, on_log,
+                                       wait_seconds=140 if attempt == 1 else 120)
+        except Exception as exc:  # noqa: BLE001 - a locked profile should not end the attempt
+            on_log(f"browser attempt {attempt} failed: {exc}", "warn")
+            driver = process = None
+            _kill_profile(profile)
+            if profile != PROFILE_DIR:
+                shutil.rmtree(profile, ignore_errors=True)
+            continue
         if _gate_ready(driver) not in ("none", "missing", ""):
             break
         on_log("gate did not clear this round", "warn")
-        cookies, user_agent = _session(driver)
         try:
             driver.quit()
         except Exception:  # noqa: BLE001
             pass
         _kill(process)
+        _kill_profile(profile)
         driver = process = None
         if profile != PROFILE_DIR:
             shutil.rmtree(profile, ignore_errors=True)
-        if attempt == 2:
-            raise RuntimeError("the site gate did not clear - try again in a minute or use LOCAL")
+    else:
+        raise RuntimeError("the site gate did not clear - try again in a minute or use LOCAL")
 
     if driver is None:
         raise RuntimeError("the site gate did not clear")
@@ -231,24 +259,39 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
 
         download_url = ""
         file_path = ""
-        deadline = time.time() + 120
+        deadline = time.time() + 1800
+        last_size = -1
+        stable_since = time.time()
+        last_note = 0
+        seen_partial = False
         while time.time() < deadline:
-            current = driver.current_url or ""
-            if "do=download" in current:
-                download_url = urljoin(site.BASE + "/", current)
+            partial = [n for n in os.listdir(dest_dir) if n.endswith(".crdownload")]
+            if partial:
+                seen_partial = True
+            current_files = _new_download(dest_dir, before)
+            if current_files:
+                size = os.path.getsize(current_files)
+                if size != last_size:
+                    last_size = size
+                    stable_since = time.time()
+                elif not partial and time.time() - stable_since > 8:
+                    file_path = current_files
+                    break
+                elif time.time() - last_note > 15:
+                    last_note = time.time()
+                    on_log(f"browser download {size / 1024 / 1024:.1f} MB")
+            if not download_url:
+                try:
+                    answer = driver.execute_script(
+                        "return window.__gateResult ? (window.__gateResult.url || '') : ''")
+                except Exception:  # noqa: BLE001
+                    answer = ""
+                if answer and "do=download" in answer:
+                    download_url = urljoin(site.BASE + "/", answer)
+                    on_log("gate handed out a signed link")
+            if download_url and not seen_partial and time.time() - last_note > 40:
                 break
-            file_path = _new_download(dest_dir, before)
-            if file_path:
-                break
-            try:
-                answer = driver.execute_script(
-                    "return window.__gateResult ? (window.__gateResult.url || '') : ''")
-            except Exception:  # noqa: BLE001
-                answer = ""
-            if answer and "do=download" in answer:
-                download_url = urljoin(site.BASE + "/", answer)
-                break
-            time.sleep(1.5)
+            time.sleep(2)
 
         cookies, user_agent = _session(driver)
     finally:
@@ -257,15 +300,39 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
         except Exception:  # noqa: BLE001
             pass
         _kill(process)
+        _kill_profile(PROFILE_DIR)
 
     if not file_path and download_url:
-        file_path = _download_with_cookies(download_url, dest_dir, cookies, user_agent,
-                                           on_log, on_progress, referer=getfile_url)
+        try:
+            file_path = _download_with_cookies(download_url, dest_dir, cookies, user_agent,
+                                               on_log, on_progress, referer=getfile_url)
+        except Exception as exc:  # noqa: BLE001
+            on_log(f"signed link refused ({exc}) - waiting for the browser copy", "warn")
+            file_path = _wait_browser_file(dest_dir, before, on_log, timeout=1800)
     if not file_path:
         raise RuntimeError("gate cleared but the file never arrived")
     on_log(f"pulled through the gateway: {os.path.basename(file_path)}")
     on_progress(1, 1)
     return file_path
+
+
+def _wait_browser_file(dest_dir, before, on_log, timeout=1800):
+    """Let the browser finish writing its own copy of the file."""
+    deadline = time.time() + timeout
+    last_size = -1
+    stable = time.time()
+    while time.time() < deadline:
+        candidate = _new_download(dest_dir, before)
+        partial = [n for n in os.listdir(dest_dir) if n.endswith(".crdownload")]
+        if candidate:
+            size = os.path.getsize(candidate)
+            if size != last_size:
+                last_size = size
+                stable = time.time()
+            elif not partial and time.time() - stable > 8:
+                return candidate
+        time.sleep(2)
+    return ""
 
 
 def _download_with_cookies(url, dest_dir, cookies, user_agent, on_log, on_progress, referer):
@@ -274,6 +341,8 @@ def _download_with_cookies(url, dest_dir, cookies, user_agent, on_log, on_progre
     session.cookies.update(cookies)
     headers = {"User-Agent": user_agent, "Referer": referer}
     with session.get(url, headers=headers, stream=True, timeout=120, allow_redirects=True) as response:
+        if response.status_code >= 400:
+            raise RuntimeError(f"HTTP {response.status_code} from the signed link")
         response.raise_for_status()
         ctype = (response.headers.get("Content-Type") or "").lower()
         if "text/html" in ctype:
