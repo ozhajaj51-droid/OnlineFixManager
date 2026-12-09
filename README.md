@@ -1,4 +1,4 @@
-# OnlineFix Manager 2.4.0
+# OnlineFix Manager 2.5.0
 
 [![release](https://img.shields.io/github/v/release/ozhajaj51-droid/OnlineFixManager?color=43a51f)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases/latest)
 [![download](https://img.shields.io/github/downloads/ozhajaj51-droid/OnlineFixManager/total?color=4aa8e0)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases)
@@ -16,13 +16,20 @@ dist\OnlineFixManager.exe
 That is the whole install - double-click, no Python needed. To run from source
 instead: `run.bat` (needs Python 3.10+). To rebuild the exe: `build_exe.bat`.
 
+**One prompt, at launch.** The exe asks for administrator rights once when it
+starts (Windows' own UAC). That is what makes everything after it invisible: an
+elevated app can run and drive the fix installers without a second prompt. Say no
+and the app still opens, just limited to folders you can already write.
+
 ## No browser window, ever
 
 freetp.org puts its mirrors behind a 30 s counter and a Cloudflare Turnstile check.
 The app handles that itself, with nothing on screen:
 
-1. it starts your installed Edge (or Chrome) with its **own throw-away profile**, its
-   own debugging port, and the window moved off-screen - no taskbar entry appears;
+1. it starts your installed Edge (or Chrome) with its **own profile**, its own
+   debugging port, and the window moved off-screen - no taskbar entry appears. The
+   profile is kept between runs so the gate's clearance cookies make later
+   installs clear in seconds instead of a cold minute;
 2. it waits while Turnstile passes on its own for that clean, non-automated session
    (typically ~25-30 s), never solving a captcha by force;
 3. it clicks the site's download button through CDP, then reads the signed
@@ -51,15 +58,17 @@ SETTINGS has the two switches: `check_updates` and `auto_install_updates`.
 ## When silent flags don't take, it drives the installer
 
 Not every fix responds to `/VERYSILENT /DIR=`. After a silent run the app compares
-the game folder before and after:
+the game folder before and after (path, size and mtime - an overwritten file counts):
 
-- files appeared → done, nothing was on screen;
-- nothing appeared, or the builder is unknown → it **opens the installer** and does
-  what a person would: focuses the path box, replaces the contents with the detected
-  game folder, types it, presses Enter, and keeps pressing Next/Finish on each page
-  until the process exits.
+- files changed → done, nothing was on screen;
+- nothing changed, or the builder is unknown → it **opens the installer hidden** and
+  does what a person would: writes the detected game folder into every path box it
+  finds, then clicks Next/Install on each page until the process exits.
 
-Then it re-checks the folder, reports how many files landed, and the game is launched.
+The wizard is driven by window messages, never by typing into your desktop, so it
+can stay invisible the whole time. Every step is bounded: a page that does not
+change and a folder that stops growing for 3 minutes ends the wait, and the install
+finishes with whatever landed. Then it re-checks the folder and launches the game.
 
 ## Fix package first, repack only as a last resort
 
@@ -122,13 +131,11 @@ Clicking **DOWNLOAD + INSTALL** is the only click:
    Inno Setup `/VERYSILENT /DIR=`, NSIS `/S /D=`, 7-Zip SFX `-y -gm2 -o`,
    WinRAR SFX `-s -d` - launched with `CREATE_NO_WINDOW` + `SW_HIDE` and no
    console, waited on, exit code logged;
-5. unknown/custom installers are never shown either - the files are already in
-   place, so the installer is skipped entirely;
+5. unknown/custom installers are driven page by page with the folder already
+   filled in - still with nothing on screen;
 6. the game executable is located and the PLAY button lights up.
 
-No prompt, no wizard, no "select folder". The only window that can still appear
-is Windows' own UAC, and only if the game folder is protected - uncheck
-"Allow an admin prompt" in SETTINGS to avoid even that.
+No prompt, no wizard, no "select folder" - apart from the one UAC at launch.
 
 ## Catalog
 

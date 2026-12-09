@@ -33,6 +33,51 @@ def _free_port():
         return sock.getsockname()[1]
 
 
+def _watch_dirs(dest_dir):
+    folders = [dest_dir, os.path.join(os.path.expanduser("~"), "Downloads")]
+    unique = []
+    for folder in folders:
+        if folder and os.path.isdir(folder) and folder not in unique:
+            unique.append(folder)
+    return unique
+
+
+def _snap(folders):
+    state = {}
+    for folder in folders:
+        try:
+            state[folder] = set(os.listdir(folder))
+        except OSError:
+            state[folder] = set()
+    return state
+
+
+def _newest(folders, before):
+    best = ""
+    best_time = 0.0
+    for folder in folders:
+        candidate = _new_download(folder, before.get(folder, set()))
+        if not candidate:
+            continue
+        try:
+            stamp = os.path.getmtime(candidate)
+        except OSError:
+            continue
+        if stamp > best_time:
+            best, best_time = candidate, stamp
+    return best
+
+
+def _any_partial(folders):
+    for folder in folders:
+        try:
+            if any(name.endswith(".crdownload") for name in os.listdir(folder)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _new_download(folder, before):
     try:
         entries = [name for name in os.listdir(folder) if name not in before]
@@ -47,13 +92,15 @@ def _new_download(folder, before):
 
 
 def _click_widget(driver):
-    """Click the Turnstile checkbox area if one is rendered."""
+    """Scroll the Turnstile widget into view and click its checkbox like a person:
+    a move first, then press and release on the box."""
     try:
         rect = driver.execute_script("""
             var f = document.querySelector('iframe[src*="challenges.cloudflare.com"]')
                  || document.querySelector('.ftp-dl-action iframe')
                  || document.querySelector('iframe');
             if (!f) return null;
+            f.scrollIntoView({block: 'center', inline: 'center'});
             var r = f.getBoundingClientRect();
             return [r.left, r.top, r.width, r.height];
         """)
@@ -61,14 +108,29 @@ def _click_widget(driver):
             return False
         left, top, width, height = rect
         for x, y in ((left + 26, top + height / 2), (left + width / 2, top + height / 2)):
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent",
+                                   {"type": "mouseMoved", "x": int(x), "y": int(y)})
+            time.sleep(0.25)
             for kind in ("mousePressed", "mouseReleased"):
                 driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
                     "type": kind, "x": int(x), "y": int(y),
                     "button": "left", "clickCount": 1})
-            time.sleep(1.2)
+            time.sleep(0.8)
         return True
     except Exception:  # noqa: BLE001
         return False
+
+
+def _turnstile_state(driver):
+    try:
+        return driver.execute_script(
+            "var i=document.querySelector('input[name=cf-turnstile-response]');"
+            "var f=document.querySelector('iframe[src]');"
+            "f=(f && f.src.indexOf('challenges.cloudflare.com')>=0)?f:null;"
+            "return (i ? 'token ' + i.value.length + ' chars' : 'no token field')"
+            " + (f ? ', widget shown' : ', no widget');")
+    except Exception:  # noqa: BLE001
+        return "state unknown"
 
 
 def _gate_ready(driver):
@@ -129,29 +191,39 @@ def _attempt(getfile_url, dest_dir, profile, on_log, wait_seconds):
         except Exception:  # noqa: BLE001
             pass
 
-        on_log("warming the browser session on the site")
-        time.sleep(4)
+        time.sleep(1.5)
         driver.get(getfile_url)
-        time.sleep(2)
+        time.sleep(0.8)
 
         start = time.time()
-        clicked = False
+        last_click = 0
         last_note = 0
+        reloaded = False
         while time.time() - start < wait_seconds:
             display = _gate_ready(driver)
             if display not in ("none", "missing", ""):
                 return driver, process
             elapsed = int(time.time() - start)
-            if not clicked and elapsed >= 8:
-                clicked = _click_widget(driver)
-                if clicked:
-                    on_log("clicked the verification box")
-            if elapsed - last_note >= 20:
-                on_log(f"gate check {elapsed}s / {wait_seconds}s")
+            if elapsed >= 25 and not reloaded and "no widget" in _turnstile_state(driver):
+                reloaded = True
+                on_log("the verification widget never rendered - reloading the gate page")
+                driver.get(getfile_url)
+                time.sleep(2)
+                continue
+            if elapsed >= 3 and elapsed - last_click >= 12:
+                last_click = elapsed
+                if _click_widget(driver):
+                    on_log(f"clicked the verification box ({_turnstile_state(driver)})")
+            if elapsed - last_note >= 15:
+                on_log(f"gate check {elapsed}s / {wait_seconds}s ({_turnstile_state(driver)})")
                 last_note = elapsed
-            time.sleep(2)
+            time.sleep(0.5)
         try:
             driver.save_screenshot(os.path.join(config.CACHE_DIR, "gate_last.png"))
+            with open(os.path.join(config.CACHE_DIR, "gate_last.html"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(driver.page_source or "")
+            on_log(f"gate page saved for inspection: {driver.current_url}")
         except Exception:  # noqa: BLE001
             pass
         return driver, process
@@ -211,18 +283,19 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
     os.makedirs(PROFILE_DIR, exist_ok=True)
 
     driver = process = None
-    profiles = (os.path.join(config.CACHE_DIR, "browser", f"tmp{int(time.time())}"), PROFILE_DIR)
+    # a fresh profile per run: reusing one across many automated visits got it
+    # flagged, and a flagged profile stops rendering the verification widget at all
+    profiles = (os.path.join(config.CACHE_DIR, "browser", f"run{int(time.time())}"),)
     for attempt, profile in enumerate(profiles, start=1):
         on_log(f"opening the mirror gate (attempt {attempt}, hidden browser)")
         try:
             driver, process = _attempt(getfile_url, dest_dir, profile, on_log,
-                                       wait_seconds=140 if attempt == 1 else 120)
+                                       wait_seconds=120)
         except Exception as exc:  # noqa: BLE001 - a locked profile should not end the attempt
             on_log(f"browser attempt {attempt} failed: {exc}", "warn")
             driver = process = None
             _kill_profile(profile)
-            if profile != PROFILE_DIR:
-                shutil.rmtree(profile, ignore_errors=True)
+            shutil.rmtree(profile, ignore_errors=True)
             continue
         if _gate_ready(driver) not in ("none", "missing", ""):
             break
@@ -234,8 +307,7 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
         _kill(process)
         _kill_profile(profile)
         driver = process = None
-        if profile != PROFILE_DIR:
-            shutil.rmtree(profile, ignore_errors=True)
+        shutil.rmtree(profile, ignore_errors=True)
     else:
         raise RuntimeError("the site gate did not clear - try again in a minute or use LOCAL")
 
@@ -259,25 +331,29 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
 
         download_url = ""
         file_path = ""
-        deadline = time.time() + 1800
+        folders = _watch_dirs(dest_dir)
+        state = _snap(folders)
+        deadline = time.time() + 900
         last_size = -1
         stable_since = time.time()
         last_note = 0
         seen_partial = False
         while time.time() < deadline:
-            partial = [n for n in os.listdir(dest_dir) if n.endswith(".crdownload")]
-            if partial:
+            if _any_partial(folders):
                 seen_partial = True
-            current_files = _new_download(dest_dir, before)
-            if current_files:
-                size = os.path.getsize(current_files)
+            candidate = _newest(folders, state)
+            if candidate:
+                try:
+                    size = os.path.getsize(candidate)
+                except OSError:
+                    size = 0
                 if size != last_size:
                     last_size = size
                     stable_since = time.time()
-                elif not partial and time.time() - stable_since > 8:
-                    file_path = current_files
+                elif not _any_partial(folders) and time.time() - stable_since > 6:
+                    file_path = candidate
                     break
-                elif time.time() - last_note > 15:
+                elif time.time() - last_note > 12:
                     last_note = time.time()
                     on_log(f"browser download {size / 1024 / 1024:.1f} MB")
             if not download_url:
@@ -289,9 +365,7 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
                 if answer and "do=download" in answer:
                     download_url = urljoin(site.BASE + "/", answer)
                     on_log("gate handed out a signed link")
-            if download_url and not seen_partial and time.time() - last_note > 40:
-                break
-            time.sleep(2)
+            time.sleep(1)
 
         cookies, user_agent = _session(driver)
     finally:
@@ -300,7 +374,7 @@ def fetch_gated(getfile_url, dest_dir, on_log=None, on_progress=None, timeout=20
         except Exception:  # noqa: BLE001
             pass
         _kill(process)
-        _kill_profile(PROFILE_DIR)
+        _kill_profile(profiles[0] if profiles else "")
 
     if not file_path and download_url:
         try:
@@ -331,7 +405,7 @@ def _wait_browser_file(dest_dir, before, on_log, timeout=1800):
                 stable = time.time()
             elif not partial and time.time() - stable > 8:
                 return candidate
-        time.sleep(2)
+        time.sleep(1)
     return ""
 
 

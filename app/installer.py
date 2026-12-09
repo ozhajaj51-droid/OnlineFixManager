@@ -64,16 +64,36 @@ FOLDER_WORDS = ("folder", "path", "directory", "select", "install", "setup", "\u
                 "\u0443\u0441\u0442\u0430\u043d\u043e\u0432", "\u043f\u0443\u0442\u044c", "\u0440\u0430\u0441\u043f\u043e\u043b\u043e\u0436", "\u0432\u044b\u0431\u0435\u0440")
 
 
+WM_GETTEXT = 0x000D
+SMTO_ABORTIFHUNG = 0x0002
+
+# explicit prototypes: an unchecked LPARAM truncates a 64-bit pointer
+user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p]
+user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, ctypes.c_void_p,
+                                       wt.UINT, wt.UINT,
+                                       ctypes.POINTER(ctypes.c_size_t)]
+
+
 def _window_text(hwnd):
-    buffer = ctypes.create_unicode_buffer(512)
-    user32.GetWindowTextW(hwnd, buffer, 512)
+    """WM_GETTEXT, not GetWindowText: the caption of another process's *control*
+    is only readable through the message, and a hung installer must not block us."""
+    buffer = ctypes.create_unicode_buffer(1024)
+    result = ctypes.c_size_t(0)
+    ok = user32.SendMessageTimeoutW(hwnd, WM_GETTEXT, 1024,
+                                    ctypes.cast(buffer, ctypes.c_void_p),
+                                    SMTO_ABORTIFHUNG, 500, ctypes.byref(result))
+    if ok and buffer.value:
+        return buffer.value
+    user32.GetWindowTextW(hwnd, buffer, 1024)
     return buffer.value
 
 
 def _children(hwnd):
     found = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def callback(child, _lparam):
         cls = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(child, cls, 64)
@@ -87,10 +107,10 @@ def _children(hwnd):
 def _dialogs():
     found = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
     def callback(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
+        # hidden dialogs count too: the wizard is driven by messages, never by input,
+        # so it can stay off screen while it installs
         cls = ctypes.create_unicode_buffer(64)
         user32.GetClassNameW(hwnd, cls, 64)
         if cls.value == "#32770":
@@ -101,142 +121,254 @@ def _dialogs():
     return found
 
 
-def _send_key(vk, down=True, ctrl=False):
-    if ctrl:
-        item = _INPUT(type=1)
-        item.u.ki = _KEYBDINPUT(wVk=0x11, wScan=0, dwFlags=0 if down else KEYEVENTF_KEYUP,
-                                time=0, dwExtraInfo=None)
-        user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
-    flags = 0 if down else KEYEVENTF_KEYUP
-    item = _INPUT(type=1)
-    item.u.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)
-    user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
-    time.sleep(0.02)
+VK_RETURN = 0x0D
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+STILL_ACTIVE = 259
+SW_HIDE = 0
+
+SWP_HIDEWINDOW = 0x0080
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+GW_OWNER = 4
+
+SKIP_WORDS = ("back", "\u043d\u0430\u0437\u0430\u0434", "cancel", "\u043e\u0442\u043c\u0435\u043d\u0430",
+              "abort", "exit", "\u0432\u044b\u0445\u043e\u0434")
+YES_WORDS = ("yes", "\u0434\u0430", "ok", "\u043e\u043a", "\u043e\u043a\u0435\u0439")
 
 
-def _type_unicode(text):
-    for char in text:
-        for flags in (0x0004, 0x0004 | KEYEVENTF_KEYUP):
-            item = _INPUT(type=1)
-            item.u.ki = _KEYBDINPUT(wVk=0, wScan=ord(char), dwFlags=flags, time=0,
-                                    dwExtraInfo=None)
-            user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
-            time.sleep(0.004)
+def _window_pid(hwnd):
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
 
 
-def _fill_dialog(hwnd, game_dir, on_log):
-    """Focus the installer's path box, replace its contents, then move on."""
-    user32.SetForegroundWindow(hwnd)
-    time.sleep(0.25)
-    children = _children(hwnd)
-    edits = [handle for handle, cls, _text in children if "edit" in cls]
-    buttons = [(handle, text.strip().lower()) for handle, cls, text in children
-               if "button" in cls]
-
-    if edits:
-        edit = edits[0]
-        user32.SetFocus(edit)
-        time.sleep(0.15)
-        _send_key(0x11, down=True)          # ctrl down
-        _send_key(0x41, down=True)          # a
-        _send_key(0x41, down=False)
-        _send_key(0x11, down=False)
-        _type_unicode(game_dir)
-        on_log(f"typed the folder into the installer: {game_dir}")
-        time.sleep(0.3)
-        _send_key(0x0D)
-        return True
-
-    for handle, text in buttons:
-        if text in NEXT_WORDS:
-            user32.SetFocus(handle)
-            _send_key(0x20)
-            return True
-    _press_enter()
-    return False
+def _visible(hwnd):
+    return bool(user32.IsWindowVisible(hwnd))
 
 
-KEYEVENTF_KEYUP = 0x0002
+def _enabled(hwnd):
+    return bool(user32.IsWindowEnabled(hwnd))
 
 
-class _KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
-                ("time", wt.DWORD), ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+def _buttons(hwnd):
+    return [(handle, text.strip().lower()) for handle, cls, text in _children(hwnd)
+            if "button" in cls and _enabled(handle)]
 
 
-class _MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
-                ("dwFlags", wt.DWORD), ("time", wt.DWORD),
-                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+def _click(handle):
+    return bool(user32.SendMessageW(handle, BM_CLICK, 0, None))
 
 
-class _HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+def _set_text(handle, value):
+    """Write the folder into an edit box and confirm the control took it."""
+    payload = ctypes.create_unicode_buffer(value)
+    user32.SendMessageW(handle, WM_SETTEXT, 0, ctypes.cast(payload, ctypes.c_void_p))
+    buffer = ctypes.create_unicode_buffer(1024)
+    user32.SendMessageTimeoutW(handle, WM_GETTEXT, 1024,
+                               ctypes.cast(buffer, ctypes.c_void_p),
+                               SMTO_ABORTIFHUNG, 500, None)
+    got = buffer.value.strip().rstrip("\\/").lower()
+    return got == value.strip().rstrip("\\/").lower()
 
 
-class _INPUTUNION(ctypes.Union):
-    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT), ("hi", _HARDWAREINPUT)]
+def _post_enter(hwnd):
+    # posted, not injected: no foreground rights needed, so it works across integrity levels
+    user32.PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 0)
+    user32.PostMessageW(hwnd, WM_KEYUP, VK_RETURN, 0)
 
 
-class _INPUT(ctypes.Structure):
-    _fields_ = [("type", wt.DWORD), ("u", _INPUTUNION)]
+def _page_signature(hwnd):
+    parts = [cls + ":" + text for _h, cls, text in _children(hwnd)]
+    return "|".join(parts)[:4000]
 
 
-def _press_enter():
-    for flags in (0, KEYEVENTF_KEYUP):
-        item = _INPUT(type=1)
-        item.u.ki = _KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)
-        user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
-        time.sleep(0.03)
+def _drive(hwnd, game_dir):
+    """Fill any path box on this page, then advance it. Returns what it did."""
+    edits = [handle for handle, cls, _t in _children(hwnd)
+             if "edit" in cls and _enabled(handle)]
+    filled = False
+    for edit in edits:
+        if _set_text(edit, game_dir):
+            filled = True
+    buttons = _buttons(hwnd)
+    usable = [(handle, text) for handle, text in buttons
+              if text and not any(word in text for word in SKIP_WORDS)]
+    for handle, text in usable:
+        if any(word in text for word in NEXT_WORDS):
+            _click(handle)
+            return ("filled the path and clicked '%s'" if filled else "clicked '%s'") % text
+    for handle, text in usable:
+        if any(word in text for word in YES_WORDS):
+            _click(handle)
+            return ("filled the path and answered '%s'" if filled else "answered '%s'") % text
+    _post_enter(hwnd)
+    return "filled the path and pressed enter" if filled else "pressed enter"
 
 
-def _auto_answer(game_dir, on_log, timeout=600, stop_after=6):
-    deadline = time.time() + timeout
-    handled = set()
-    while time.time() < deadline:
-        for hwnd in _dialogs():
-            if hwnd in handled:
-                continue
-            title = _window_text(hwnd).lower()
-            if "onlinefix" in title:
-                continue
-            handled.add(hwnd)
-            if len(handled) > stop_after:
-                return
-            _fill_dialog(hwnd, game_dir, on_log)
-            time.sleep(1.2)
-        time.sleep(0.6)
+TH32CS_SNAPPROCESS = 0x00000002
 
 
-def run_interactive(exe, game_dir, on_log=None, timeout=900):
-    """Open the installer visibly, type the folder in, let it finish."""
-    on_log = on_log or (lambda _m: None)
-    on_log("opening the installer so it can take the folder itself")
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD), ("szExeFile", wt.WCHAR * 260)]
+
+
+def process_tree(root_pid):
+    """Every pid the installer spawned - some builders unpack themselves into %TEMP%
+    and re-launch, and those copies own the windows we have to drive."""
+    kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    invalid = ctypes.c_void_p(-1).value
+    if not snapshot or snapshot == invalid:
+        return {root_pid}
+    table = {}
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(entry)
+    if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+        while True:
+            table[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                break
+    kernel32.CloseHandle(snapshot)
+
+    family = {root_pid}
+    for _ in range(6):                      # depth guard, not a hop limit guess
+        added = {pid for pid, parent in table.items()
+                 if parent in family and pid not in family}
+        if not added:
+            break
+        family |= added
+    return family
+
+
+def _launch_installer(exe, elevated, args="", workdir=None):
     info = SHELLEXECUTEINFOW()
     info.cbSize = ctypes.sizeof(info)
-    info.fMask = 0x00000040
-    info.lpVerb = "runas"
+    info.fMask = 0x00000040          # SEE_MASK_NOCLOSEPROCESS
+    info.lpVerb = "runas" if elevated else "open"
     info.lpFile = exe
-    info.lpDirectory = os.path.dirname(exe)
-    info.nShow = 1
+    info.lpParameters = args or None
+    info.lpDirectory = workdir or os.path.dirname(exe)
+    info.nShow = SW_HIDE
     if not shell32.ShellExecuteExW(ctypes.byref(info)):
         error = ctypes.get_last_error()
         raise OSError(f"could not start the installer: {ctypes.WinError(error)}")
-    threading.Thread(target=_auto_answer, args=(game_dir, on_log, timeout), daemon=True).start()
-    kernel32.WaitForSingleObject(info.hProcess, int(timeout * 1000))
-    code = wt.DWORD()
-    kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
-    kernel32.CloseHandle(info.hProcess)
-    return int(code.value)
+    return info.hProcess
 
+
+def _exit_state(handle):
+    code = wt.DWORD()
+    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+        return False, -1
+    return code.value == STILL_ACTIVE, int(code.value)
+
+
+def _dir_weight(root, since=0.0):
+    """How much the installer has written into the folder - bytes, not just names -
+    counting only entries touched since it started, so a pre-existing library
+    cannot mask a slow copy."""
+    weight = 0
+    if not root or not os.path.isdir(root):
+        return 0
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                stat = os.stat(os.path.join(base, name))
+            except OSError:
+                continue
+            if stat.st_mtime >= since:
+                weight += 1 + stat.st_size // (1024 * 1024)
+    return weight
+
+
+def run_interactive(exe, game_dir, on_log=None, timeout=900, stall_after=180, args="",
+                    workdir=None):
+    """Open the installer and hand it the game folder: fill the path box, click
+    through every page, and stop it if it sits still. Bounded on every axis so the
+    app can never hang waiting for a wizard."""
+    on_log = on_log or (lambda _m: None)
+    elevated_session = is_elevated()
+    on_log("opening the installer with admin rights already in hand" if elevated_session
+           else "opening the installer - windows will ask once for admin")
+    handle = _launch_installer(exe, not elevated_session, args, workdir)
+    pid = int(kernel32.GetProcessId(handle))
+    hint = "".join(ch for ch in os.path.splitext(os.path.basename(exe))[0].lower()
+                   if ch.isalnum())[:12]
+    started = time.time()
+    deadline = started + timeout
+    weight = _dir_weight(game_dir, since=started)
+    signature, changed_at = "", time.time()
+    driven = {}
+    code = 0
+
+    while True:
+        alive, exit_code = _exit_state(handle)
+        if not alive:
+            code = exit_code
+            break
+        if time.time() > deadline:
+            on_log("the installer would not close - stopping it so the install can finish",
+                   "warn")
+            kernel32.TerminateProcess(handle, 1)
+            code = -1
+            break
+
+        owned = process_tree(pid)
+        windows = []
+        for hwnd in _dialogs():
+            owner = _window_pid(hwnd)
+            if owner in owned:
+                windows.append(hwnd)
+            else:
+                title = "".join(ch for ch in _window_text(hwnd).lower() if ch.isalnum())
+                if hint and hint in title:
+                    windows.append(hwnd)  # the builder detached from its parent
+
+        current = signature
+        for hwnd in windows:
+            page_signature = _page_signature(hwnd)
+            current = f"{hwnd}|{hash(page_signature)}"
+            if driven.get(hwnd) == page_signature:
+                continue          # same page, already answered - let the installer work
+            driven[hwnd] = page_signature
+            on_log("installer page: " + _drive(hwnd, game_dir))
+            time.sleep(0.4)
+        if not windows:
+            current = f"waiting|{weight}"
+
+        grown = _dir_weight(game_dir, since=started)
+        if current != signature or grown != weight:
+            signature, weight, changed_at = current, grown, time.time()
+        elif time.time() - changed_at > stall_after:
+            on_log("the installer stopped reacting - closing it", "warn")
+            kernel32.TerminateProcess(handle, 1)
+            code = -1
+            break
+        time.sleep(1.0)
+
+    kernel32.CloseHandle(handle)
+    return code
 
 def snapshot(root, limit=4000):
+    """Files by path with size and mtime - an overwritten file is a change too."""
     seen = set()
     if not root or not os.path.isdir(root):
         return seen
     for base, _dirs, files in os.walk(root):
         for name in files:
-            seen.add(os.path.relpath(os.path.join(base, name), root).lower())
+            full = os.path.join(base, name)
+            try:
+                stat = os.stat(full)
+            except OSError:
+                continue
+            seen.add(f"{os.path.relpath(full, root).lower()}:{stat.st_size}:{int(stat.st_mtime)}")
             if len(seen) >= limit:
                 return seen
     return seen
@@ -574,6 +706,15 @@ def copy_tree(src_root, game_dir, on_log=None, skip_paths=()):
 
 
 # ---------------------------------------------------------------- ghost install
+def _try_interactive(setup, game_dir, on_log, timeout, workdir):
+    """run_interactive, but a refused elevation is a result, not a crash."""
+    try:
+        return run_interactive(setup, game_dir, on_log, timeout=timeout, workdir=workdir)
+    except OSError as exc:
+        on_log(f"could not open the installer: {exc}", "warn")
+        return None
+
+
 def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, payload_copied=0,
                   interactive_fallback=True):
     """Run the package installer with the game folder supplied - silently when the
@@ -596,7 +737,7 @@ def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, paylo
             on_log(f"{kind} installers cannot run headless", "warn")
             return {"ran": False, "kind": kind, "code": None, "mode": "copy-only"}
         on_log("no silent switches for this one - opening it with the folder ready")
-        code = run_interactive(setup, game_dir, on_log, timeout=timeout)
+        code = _try_interactive(setup, game_dir, on_log, timeout, workdir)
         added = len(snapshot(game_dir) - before)
         on_log(f"installer finished (code {code}), {added} new file(s)", "ok" if added else "warn")
         return {"ran": added > 0, "kind": kind, "code": code, "mode": "interactive"}
@@ -630,7 +771,7 @@ def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, paylo
     if interactive_fallback and added == 0:
         on_log("silent run changed nothing - opening the installer so it can take the path",
                "warn")
-        code2 = run_interactive(setup, game_dir, on_log, timeout=timeout)
+        code2 = _try_interactive(setup, game_dir, on_log, timeout, workdir)
         added2 = len(snapshot(game_dir) - before)
         on_log(f"open installer finished (code {code2}), {added2} new file(s)",
                "ok" if added2 else "warn")

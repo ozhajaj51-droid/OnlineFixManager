@@ -17,6 +17,7 @@ if not defined PY ( echo Python 3.10+ required. & pause & exit /b 1 )
 
 %PY% -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name OnlineFixManager ^
+  --uac-admin ^
   --icon "assets\icon.ico" ^
   --add-data "assets;assets" ^
   --hidden-import PIL._tkinter_finder ^

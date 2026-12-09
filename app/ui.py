@@ -5,7 +5,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, ttk
 
 from . import catalog, config, covers, detect, fetcher, installer, site, theme, updater, widgets
 from .version import VERSION
@@ -64,6 +64,11 @@ class App(tk.Tk):
         self._search_job = None
         self._card_items = {}
         self._cover_items = {}
+        self._card_outline = {}
+        self._page_cache = {}
+        self._detect_cache = {}
+        self._detail_for = ""
+        self._toast_box = None
         self._big_cover_item = None
 
         self._build_styles()
@@ -72,6 +77,11 @@ class App(tk.Tk):
         self.after(300, self._bootstrap)
         if self.cfg.get("check_updates", True):
             self.after(1500, self.check_updates)
+        self.bind("<F5>", lambda _e: self.start_install())
+        self.bind("<Prior>", lambda _e: self.turn_page(-1))
+        self.bind("<Next>", lambda _e: self.turn_page(1))
+        self.bind("<Control-f>", lambda _e: self.search_entry.focus_set())
+        self.bind("<Escape>", lambda _e: self.search_var.set(""))
 
     # ------------------------------------------------------------------ styles
     def _build_styles(self):
@@ -303,8 +313,11 @@ class App(tk.Tk):
         self.stage_label = tk.Label(footer, text="", bg=theme.SURFACE, fg=theme.MUTED,
                                     font=theme.font(8))
         self.stage_label.pack(side="left", padx=(10, 0))
+        self.progress_label = tk.Label(footer, text="", bg=theme.SURFACE, fg=theme.MUTED,
+                                       font=theme.font(8, "bold"), width=5, anchor="e")
+        self.progress_label.pack(side="right", padx=(8, 18))
         self.progress = widgets.ProgressBar(footer, height=6)
-        self.progress.pack(side="right", fill="x", expand=True, padx=18)
+        self.progress.pack(side="right", fill="x", expand=True, padx=(0, 0))
 
     # ------------------------------------------------------------------ data
     def _bootstrap(self):
@@ -384,7 +397,7 @@ class App(tk.Tk):
             self.search_placeholder.place(x=34, rely=0.5, anchor="w")
         if self._search_job:
             self.after_cancel(self._search_job)
-        self._search_job = self.after(220, self._apply_search)
+        self._search_job = self.after(120, self._apply_search)
 
     def _apply_search(self):
         self._search_job = None
@@ -419,6 +432,7 @@ class App(tk.Tk):
         self.canvas.delete("all")
         self._card_items.clear()
         self._cover_items.clear()
+        self._card_outline.clear()
         width = max(self.canvas.winfo_width(), CARD_W + GRID_PAD * 2)
         cols = max(1, (width - GRID_PAD) // (CARD_W + GRID_PAD))
         left = GRID_PAD + max(0, (width - cols * (CARD_W + GRID_PAD)) // 2)
@@ -443,9 +457,10 @@ class App(tk.Tk):
     def _draw_card(self, x, y, game):
         selected = self.selected and self.selected["id"] == game["id"]
         tag = f"game{game['id']}"
-        widgets.round_rect(self.canvas, x, y, x + CARD_W, y + CARD_H, 10,
-                           fill=theme.SURFACE, outline=theme.ACCENT if selected else theme.BORDER,
-                           width=2 if selected else 1, tags=(tag,))
+        shape = widgets.round_rect(self.canvas, x, y, x + CARD_W, y + CARD_H, 10,
+                                   fill=theme.SURFACE,
+                                   outline=theme.ACCENT if selected else theme.BORDER,
+                                   width=2 if selected else 1, tags=(tag,))
         img_x = x + (CARD_W - COVER_W) // 2
         img_y = y + 9
         widgets.round_rect(self.canvas, img_x, img_y, img_x + COVER_W, img_y + COVER_H, 6,
@@ -466,14 +481,15 @@ class App(tk.Tk):
                                 font=theme.font(9, "bold"), width=CARD_W - 20, anchor="nw",
                                 tags=(tag,))
         chip = self._card_chip(game)
-        self.canvas.create_text(x + 10, y + CARD_H - 22, text=chip,
-                                fill=theme.ACCENT if selected else theme.MUTED,
-                                font=theme.font(7, "bold"), anchor="nw", tags=(tag,))
+        chip_item = self.canvas.create_text(x + 10, y + CARD_H - 22, text=chip,
+                                            fill=theme.ACCENT if selected else theme.MUTED,
+                                            font=theme.font(7, "bold"), anchor="nw", tags=(tag,))
+        self._card_outline[game["id"]] = (shape, chip_item)
         self.canvas.tag_bind(tag, "<Button-1>", lambda _e, g=game: self.select_game(g))
         self.canvas.tag_bind(tag, "<Double-Button-1>",
                              lambda _e, g=game: self._quick_install(g))
-        self.canvas.tag_bind(tag, "<Enter>", lambda _e: self.canvas.configure(cursor="hand2"))
-        self.canvas.tag_bind(tag, "<Leave>", lambda _e: self.canvas.configure(cursor=""))
+        self.canvas.tag_bind(tag, "<Enter>", lambda _e, g=game: self._hover_card(g, True))
+        self.canvas.tag_bind(tag, "<Leave>", lambda _e, g=game: self._hover_card(g, False))
 
     GENRE_MAP = {
         "\u044d\u043a\u0448\u0435\u043d\u044b": "ACTION", "\u044d\u043a\u0448\u0435\u043d": "ACTION",
@@ -519,6 +535,21 @@ class App(tk.Tk):
             return cls._localize_genre(tag)
         return catalog.category_title(game.get("category") or "")
 
+    def _hover_card(self, game, inside):
+        self.canvas.configure(cursor="hand2" if inside else "")
+        entry = self._card_outline.get(game["id"])
+        if not entry or (self.selected and self.selected["id"] == game["id"]):
+            return
+        self.canvas.itemconfigure(entry[0],
+                                  outline=theme.ACCENT_HOVER if inside else theme.BORDER)
+
+    def _highlight_selection(self):
+        for game_id, (shape, chip) in self._card_outline.items():
+            active = bool(self.selected and self.selected["id"] == game_id)
+            self.canvas.itemconfigure(shape, outline=theme.ACCENT if active else theme.BORDER,
+                                      width=2 if active else 1)
+            self.canvas.itemconfigure(chip, fill=theme.ACCENT if active else theme.MUTED)
+
     def _on_wheel(self, event):
         self.canvas.yview_scroll(-1 * (event.delta // 120), "units")
 
@@ -528,14 +559,25 @@ class App(tk.Tk):
 
     def select_game(self, game):
         self.selected = game
-        self._render_grid()
+        self._highlight_selection()
         self.game_title.configure(text=game["name"])
         tags = game.get("tags") or ""
         self.game_meta.configure(text=tags[:120] if tags else game["url"])
         self._draw_big_cover(game)
-        self._clear_mirrors()
-        threading.Thread(target=self._detail_worker, args=(game,), daemon=True).start()
-        threading.Thread(target=self._detect_worker, args=(game["name"],), daemon=True).start()
+        cached = self._page_cache.get(game["url"])
+        if cached:
+            self.detail = cached
+            self._detail_for = game["url"]
+            self._show_mirrors(cached)
+        else:
+            self.detail = None
+            self._detail_for = ""
+            self._clear_mirrors()
+            threading.Thread(target=self._detail_worker, args=(game,), daemon=True).start()
+        if game["name"] in self._detect_cache:
+            self._show_installs(self._detect_cache[game["name"]], game["name"])
+        else:
+            threading.Thread(target=self._detect_worker, args=(game["name"],), daemon=True).start()
 
     def _draw_big_cover(self, game):
         self.big_cover.delete("all")
@@ -558,11 +600,14 @@ class App(tk.Tk):
     # ------------------------------------------------------------------ detail
     def _detail_worker(self, game):
         try:
-            page = self.client.article(game["url"])
-            self.detail = page
-            self.queue.put(("detail", page))
+            page = self._page_cache.get(game["url"]) or self.client.article(game["url"])
+            self._page_cache[game["url"]] = page
+            if self.selected and self.selected["url"] == game["url"]:
+                self.detail = page
+                self._detail_for = game["url"]
+            self.queue.put(("detail", page, game["url"]))
         except Exception as exc:  # noqa: BLE001
-            self.queue.put(("detail_failed", str(exc)))
+            self.queue.put(("detail_failed", str(exc), game["url"]))
 
     def _detect_worker(self, name):
         try:
@@ -590,13 +635,15 @@ class App(tk.Tk):
         row.pack(fill="x", pady=(6, 0))
         for index, candidate in enumerate(page.candidates[:4]):
             label = f"{index + 1} \u00b7 {candidate.kind.upper()}"
-            widgets.RoundedButton(row, label, lambda url=candidate.url: webbrowser.open(url),
+            widgets.RoundedButton(row, label, lambda url=candidate.url: self._copy_link(url),
                                   width=96, height=28, fill=theme.SURFACE_ALT,
                                   hover=theme.BORDER, fg=theme.TEXT,
                                   font=theme.font(8, "bold")).pack(side="left", padx=(0, 6))
 
-    def _show_installs(self, installs):
+    def _show_installs(self, installs, name=None):
         self.installs = installs
+        if name:
+            self._detect_cache[name] = installs
         self.path_combo.configure(values=[f"{i.name}  \u2192  {i.path}" for i in installs])
         if installs:
             best = installs[0]
@@ -623,6 +670,8 @@ class App(tk.Tk):
 
     def rescan_installs(self):
         if self.selected:
+            self._detect_cache.pop(self.selected["name"], None)
+            self.detect_label.configure(text="scanning\u2026", fg=theme.MUTED)
             threading.Thread(target=self._detect_worker, args=(self.selected["name"],),
                              daemon=True).start()
 
@@ -656,7 +705,7 @@ class App(tk.Tk):
         if self.busy:
             return
         if not self.selected:
-            messagebox.showinfo("OnlineFix", "Pick a game from the grid first.")
+            self._toast("pick a game from the grid first", "warn")
             return
         self._set_busy(True)
         self.progress.set(0.02)
@@ -664,13 +713,16 @@ class App(tk.Tk):
 
     def _resolve_worker(self):
         try:
-            page = self.detail or self.client.article(self.selected["url"])
+            page = (self.detail if self._detail_for == self.selected["url"] else None) \
+                or self._page_cache.get(self.selected["url"]) \
+                or self.client.article(self.selected["url"])
+            self._page_cache[self.selected["url"]] = page
             chosen = None
             gated = []
             fixes = []
             for candidate in page.candidates:
-                if candidate.kind == "host":
-                    gated.append(candidate)
+                if candidate.kind != "host":
+                    gated.append(candidate)   # getfile mirrors are captcha-gated by design
                     continue
                 try:
                     final, ctype, length = self.client.probe(candidate.url)
@@ -820,7 +872,7 @@ class App(tk.Tk):
                 game_dir = os.path.join(config.APP_DIR, "games", safe.strip() or "game")
                 os.makedirs(game_dir, exist_ok=True)
                 self.log(f"no installed copy found - building the game in {game_dir}", "ok")
-                self.path_var.set(game_dir)
+                self.queue.put(("path", game_dir))
                 self.cfg["last_install_dir"] = game_dir
                 config.save(self.cfg)
 
@@ -878,16 +930,52 @@ class App(tk.Tk):
         except OSError:
             pass
 
+    def _toast(self, message, kind="info"):
+        """A quiet corner note instead of a modal box - nothing blocks the bench."""
+        palette = {"info": (theme.SURFACE_ALT, theme.TEXT),
+                   "ok": (theme.ACCENT_DARK, "#eaffdf"),
+                   "warn": ("#463618", theme.WARNING),
+                   "err": ("#451f1f", "#ffd9d9")}
+        background, foreground = palette.get(kind, palette["info"])
+        if self._toast_box is not None:
+            try:
+                self._toast_box.destroy()
+            except tk.TclError:
+                pass
+        box = tk.Frame(self, bg=background, highlightthickness=1,
+                       highlightbackground=theme.BORDER)
+        tk.Frame(box, bg=foreground, width=3).pack(side="left", fill="y")
+        tk.Label(box, text=message, bg=background, fg=foreground, font=theme.font(9),
+                 wraplength=430, justify="left", padx=12, pady=9).pack(side="left")
+        box.place(relx=1.0, rely=1.0, x=-24, y=-52, anchor="se")
+        self._toast_box = box
+        self.after(5200, lambda b=box: self._drop_toast(b))
+
+    def _drop_toast(self, box):
+        try:
+            box.destroy()
+        except tk.TclError:
+            pass
+        if self._toast_box is box:
+            self._toast_box = None
+
+    def _copy_link(self, url):
+        self.clipboard_clear()
+        self.clipboard_append(url)
+        self._toast("mirror link copied to the clipboard", "ok")
+
     def _set_status(self, text, color):
         self.status_chip.configure(text=text, fg=color)
 
     def _set_busy(self, busy):
         self.busy = busy
         self.install_btn.set_enabled(not busy)
+        self.install_btn.set_text("WORKING\u2026" if busy else "DOWNLOAD + INSTALL")
         self._set_status("WORKING" if busy else "IDLE",
                          theme.WARNING if busy else theme.MUTED)
         if not busy:
-            self.after(1400, lambda: self.stage_label.configure(text=""))
+            self.after(1400, lambda: None if self.busy
+                       else self.stage_label.configure(text=""))
 
     def _on_update_available(self, info):
         self.update_info = info
@@ -920,7 +1008,7 @@ class App(tk.Tk):
             folder = self.current_install_dir()
             exe = installer.find_game_exe(folder, self.selected["name"] if self.selected else "")
         if not exe:
-            messagebox.showinfo("OnlineFix", "No game executable found. Use BROWSE to set the folder.")
+            self._toast("no game executable found - use BROWSE to set the folder", "warn")
             return
         self.game_exe = exe
         installer.launch_exe(exe, on_log=self.log)
@@ -973,8 +1061,11 @@ class App(tk.Tk):
                     self._append_log(item[1], item[2] if len(item) > 2 else "")
                 elif kind == "progress":
                     self.progress.set(item[1])
+                    self.progress_label.configure(text=f"{int(item[1] * 100)}%")
                     if len(item) > 2 and item[2]:
                         self.stage_label.configure(text=item[2])
+                elif kind == "path":
+                    self.path_var.set(item[1])
                 elif kind == "game_exe":
                     self._offer_play(item[1])
                 elif kind == "update_available":
@@ -987,6 +1078,7 @@ class App(tk.Tk):
                 elif kind == "sync_progress":
                     done, total = item[1], max(item[2], 1)
                     self.progress.set(done / total)
+                    self.progress_label.configure(text=f"{int(done * 100 / total)}%")
                     self.footer_label.configure(text=f"indexing catalog  {done}/{total} pages")
                 elif kind == "synced":
                     total, last = catalog.stats()
@@ -998,21 +1090,32 @@ class App(tk.Tk):
                     self._refresh()
                     self.log(f"catalog synced: {total:,} games", "ok")
                 elif kind == "detail":
-                    self._show_mirrors(item[1])
+                    if self.selected and len(item) > 2 and self.selected["url"] == item[2]:
+                        self._show_mirrors(item[1])
                 elif kind == "detail_failed":
                     self.log(f"page fetch failed: {item[1]}", "warn")
-                    self._show_mirrors(site.GamePage("", "", "", candidates=[]))
+                    if self.selected and len(item) > 2 and self.selected["url"] == item[2]:
+                        self._show_mirrors(site.GamePage("", "", "", candidates=[]))
                 elif kind == "installs":
-                    self._show_installs(item[1])
+                    self._show_installs(item[1], item[2] if len(item) > 2 else None)
                 elif kind == "busy":
                     self._set_busy(item[1])
                 elif kind == "status":
                     self._set_status(item[1], item[2])
                 elif kind == "error":
                     self._append_log(item[1], "err")
-                    messagebox.showerror("OnlineFix", item[1])
+                    self._toast(item[1], "err")
         except queue.Empty:
             pass
+
+        if self.busy:
+            stage = self.stage_label.cget("text")
+            if stage != getattr(self, "_last_stage", ""):
+                self._last_stage = stage
+                self._stage_since = time.time()
+            elif time.time() - getattr(self, "_stage_since", time.time()) > 30:
+                self._stage_since = time.time()
+                self.log(f"still working: {stage}", "warn")
 
         updated = self.cover_loader.drain()
         if updated:
