@@ -1,4 +1,4 @@
-# OnlineFix Manager 2.3.0
+# OnlineFix Manager 2.4.0
 
 [![release](https://img.shields.io/github/v/release/ozhajaj51-droid/OnlineFixManager?color=43a51f)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases/latest)
 [![download](https://img.shields.io/github/downloads/ozhajaj51-droid/OnlineFixManager/total?color=4aa8e0)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases)
@@ -47,6 +47,19 @@ The build carries its own version and the repo it came from. On start it asks
   **UPDATE x.y.z** button and the log says why.
 
 SETTINGS has the two switches: `check_updates` and `auto_install_updates`.
+
+## When silent flags don't take, it drives the installer
+
+Not every fix responds to `/VERYSILENT /DIR=`. After a silent run the app compares
+the game folder before and after:
+
+- files appeared → done, nothing was on screen;
+- nothing appeared, or the builder is unknown → it **opens the installer** and does
+  what a person would: focuses the path box, replaces the contents with the detected
+  game folder, types it, presses Enter, and keeps pressing Next/Finish on each page
+  until the process exits.
+
+Then it re-checks the folder, reports how many files landed, and the game is launched.
 
 ## Fix package first, repack only as a last resort
 

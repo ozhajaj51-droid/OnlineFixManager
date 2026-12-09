@@ -54,6 +54,194 @@ class SHELLEXECUTEINFOW(ctypes.Structure):
     ]
 
 
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+WM_SETTEXT = 0x000C
+BM_CLICK = 0x00F5
+
+NEXT_WORDS = ("next", "\u0434\u0430\u043b\u0435\u0435", "ok", "okay", "install", "\u0443\u0441\u0442\u0430\u043d\u043e\u0432",
+              "finish", "\u0433\u043e\u0442\u043e\u0432\u043e", "yes", "\u0434\u0430", "continue", "\u043f\u0440\u043e\u0434\u043e\u043b\u0436")
+FOLDER_WORDS = ("folder", "path", "directory", "select", "install", "setup", "\u043f\u0430\u043f\u043a",
+                "\u0443\u0441\u0442\u0430\u043d\u043e\u0432", "\u043f\u0443\u0442\u044c", "\u0440\u0430\u0441\u043f\u043e\u043b\u043e\u0436", "\u0432\u044b\u0431\u0435\u0440")
+
+
+def _window_text(hwnd):
+    buffer = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buffer, 512)
+    return buffer.value
+
+
+def _children(hwnd):
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    def callback(child, _lparam):
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(child, cls, 64)
+        found.append((int(child), cls.value.lower(), _window_text(child)))
+        return True
+
+    user32.EnumChildWindows(hwnd, callback, 0)
+    return found
+
+
+def _dialogs():
+    found = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, cls, 64)
+        if cls.value == "#32770":
+            found.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return found
+
+
+def _send_key(vk, down=True, ctrl=False):
+    if ctrl:
+        item = _INPUT(type=1)
+        item.u.ki = _KEYBDINPUT(wVk=0x11, wScan=0, dwFlags=0 if down else KEYEVENTF_KEYUP,
+                                time=0, dwExtraInfo=None)
+        user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
+    flags = 0 if down else KEYEVENTF_KEYUP
+    item = _INPUT(type=1)
+    item.u.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)
+    user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
+    time.sleep(0.02)
+
+
+def _type_unicode(text):
+    for char in text:
+        for flags in (0x0004, 0x0004 | KEYEVENTF_KEYUP):
+            item = _INPUT(type=1)
+            item.u.ki = _KEYBDINPUT(wVk=0, wScan=ord(char), dwFlags=flags, time=0,
+                                    dwExtraInfo=None)
+            user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
+            time.sleep(0.004)
+
+
+def _fill_dialog(hwnd, game_dir, on_log):
+    """Focus the installer's path box, replace its contents, then move on."""
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.25)
+    children = _children(hwnd)
+    edits = [handle for handle, cls, _text in children if "edit" in cls]
+    buttons = [(handle, text.strip().lower()) for handle, cls, text in children
+               if "button" in cls]
+
+    if edits:
+        edit = edits[0]
+        user32.SetFocus(edit)
+        time.sleep(0.15)
+        _send_key(0x11, down=True)          # ctrl down
+        _send_key(0x41, down=True)          # a
+        _send_key(0x41, down=False)
+        _send_key(0x11, down=False)
+        _type_unicode(game_dir)
+        on_log(f"typed the folder into the installer: {game_dir}")
+        time.sleep(0.3)
+        _send_key(0x0D)
+        return True
+
+    for handle, text in buttons:
+        if text in NEXT_WORDS:
+            user32.SetFocus(handle)
+            _send_key(0x20)
+            return True
+    _press_enter()
+    return False
+
+
+KEYEVENTF_KEYUP = 0x0002
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
+                ("time", wt.DWORD), ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
+                ("dwFlags", wt.DWORD), ("time", wt.DWORD),
+                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [("uMsg", wt.DWORD), ("wParamL", wt.WORD), ("wParamH", wt.WORD)]
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT), ("hi", _HARDWAREINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wt.DWORD), ("u", _INPUTUNION)]
+
+
+def _press_enter():
+    for flags in (0, KEYEVENTF_KEYUP):
+        item = _INPUT(type=1)
+        item.u.ki = _KEYBDINPUT(wVk=0x0D, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)
+        user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(_INPUT))
+        time.sleep(0.03)
+
+
+def _auto_answer(game_dir, on_log, timeout=600, stop_after=6):
+    deadline = time.time() + timeout
+    handled = set()
+    while time.time() < deadline:
+        for hwnd in _dialogs():
+            if hwnd in handled:
+                continue
+            title = _window_text(hwnd).lower()
+            if "onlinefix" in title:
+                continue
+            handled.add(hwnd)
+            if len(handled) > stop_after:
+                return
+            _fill_dialog(hwnd, game_dir, on_log)
+            time.sleep(1.2)
+        time.sleep(0.6)
+
+
+def run_interactive(exe, game_dir, on_log=None, timeout=900):
+    """Open the installer visibly, type the folder in, let it finish."""
+    on_log = on_log or (lambda _m: None)
+    on_log("opening the installer so it can take the folder itself")
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x00000040
+    info.lpVerb = "runas"
+    info.lpFile = exe
+    info.lpDirectory = os.path.dirname(exe)
+    info.nShow = 1
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        error = ctypes.get_last_error()
+        raise OSError(f"could not start the installer: {ctypes.WinError(error)}")
+    threading.Thread(target=_auto_answer, args=(game_dir, on_log, timeout), daemon=True).start()
+    kernel32.WaitForSingleObject(info.hProcess, int(timeout * 1000))
+    code = wt.DWORD()
+    kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code))
+    kernel32.CloseHandle(info.hProcess)
+    return int(code.value)
+
+
+def snapshot(root, limit=4000):
+    seen = set()
+    if not root or not os.path.isdir(root):
+        return seen
+    for base, _dirs, files in os.walk(root):
+        for name in files:
+            seen.add(os.path.relpath(os.path.join(base, name), root).lower())
+            if len(seen) >= limit:
+                return seen
+    return seen
+
+
 def is_elevated():
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -386,8 +574,10 @@ def copy_tree(src_root, game_dir, on_log=None, skip_paths=()):
 
 
 # ---------------------------------------------------------------- ghost install
-def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, payload_copied=0):
-    """Install the package with nothing on screen: silent flags, hidden process."""
+def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, payload_copied=0,
+                  interactive_fallback=True):
+    """Run the package installer with the game folder supplied - silently when the
+    builder allows it, otherwise by opening it and filling the path field."""
     on_log = on_log or (lambda _m: None)
     if not setup or not os.path.isfile(setup):
         on_log("no installer in the package - files were copied directly")
@@ -396,12 +586,20 @@ def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, paylo
         on_log("no game folder to target - package files were copied only", "warn")
         return {"ran": False, "kind": "none", "code": None, "mode": "no-folder"}
 
+    before = snapshot(game_dir)
     kind = detect_setup_type(setup)
     args = silent_arguments(kind, game_dir)
     on_log(f"installer: {os.path.basename(setup)} [{kind}]")
+
     if not args:
-        on_log(f"{kind} installers cannot run headless - package files were copied instead")
-        return {"ran": False, "kind": kind, "code": None, "mode": "copy-only"}
+        if not interactive_fallback:
+            on_log(f"{kind} installers cannot run headless", "warn")
+            return {"ran": False, "kind": kind, "code": None, "mode": "copy-only"}
+        on_log("no silent switches for this one - opening it with the folder ready")
+        code = run_interactive(setup, game_dir, on_log, timeout=timeout)
+        added = len(snapshot(game_dir) - before)
+        on_log(f"installer finished (code {code}), {added} new file(s)", "ok" if added else "warn")
+        return {"ran": added > 0, "kind": kind, "code": code, "mode": "interactive"}
 
     cmdline = f'"{setup}" {args}'
     on_log(f"running hidden: {args}")
@@ -423,12 +621,25 @@ def ghost_install(setup, game_dir, on_log=None, workdir=None, timeout=600, paylo
             on_log(f"hidden launch failed: {exc}", "warn")
             return {"ran": False, "kind": kind, "code": None, "mode": "failed"}
     elapsed = time.time() - started
-    on_log(f"installer exited with code {code} after {elapsed:.0f}s")
+    added = len(snapshot(game_dir) - before)
+    on_log(f"installer exited with code {code} after {elapsed:.0f}s, {added} new file(s)")
 
-    if code in (0, 3010):
+    if code in (0, 3010) and (added or payload_copied):
         return {"ran": True, "kind": kind, "code": code, "mode": "silent"}
+
+    if interactive_fallback and added == 0:
+        on_log("silent run changed nothing - opening the installer so it can take the path",
+               "warn")
+        code2 = run_interactive(setup, game_dir, on_log, timeout=timeout)
+        added2 = len(snapshot(game_dir) - before)
+        on_log(f"open installer finished (code {code2}), {added2} new file(s)",
+               "ok" if added2 else "warn")
+        if added2:
+            return {"ran": True, "kind": kind, "code": code2, "mode": "interactive"}
+        return {"ran": False, "kind": kind, "code": code2, "mode": "failed"}
+
     if payload_copied:
-        on_log("silent installer returned an error, files were already copied", "warn")
+        on_log("installer reported an error, package files were already copied", "warn")
         return {"ran": False, "kind": kind, "code": code, "mode": "copy-only"}
     return {"ran": False, "kind": kind, "code": code, "mode": "failed"}
 
