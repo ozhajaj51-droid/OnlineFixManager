@@ -1,4 +1,7 @@
-# OnlineFix Manager 2.0
+# OnlineFix Manager 2.1.0
+
+[![release](https://img.shields.io/github/v/release/ozhajaj51-droid/OnlineFixManager?color=43a51f)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases/latest)
+[![download](https://img.shields.io/github/downloads/ozhajaj51-droid/OnlineFixManager/total?color=4aa8e0)](https://github.com/ozhajaj51-droid/OnlineFixManager/releases)
 
 Desktop browser + invisible installer for the **freetp.org** catalog. Every game on
 the site is indexed locally; one button downloads the online-fix package, puts the
@@ -30,6 +33,20 @@ The app handles that itself, with nothing on screen:
 Measured on this machine: gate cleared at 26 s, file pulled at 38 s, zero windows.
 If Cloudflare ever refuses outright, the app reports it in the log and **LOCAL**
 takes a package you saved. It never opens your desktop browser.
+
+## Auto update
+
+The build carries its own version and the repo it came from. On start it asks
+`api.github.com/repos/ozhajaj51-droid/OnlineFixManager/releases/latest`:
+
+- newer tag than the running build → downloads `OnlineFixManager.exe` from the
+  release asset with a progress counter;
+- writes a tiny batch helper that waits for the app to exit, `copy /y` over the
+  running exe, and starts it again - then closes itself;
+- if the update is disabled or it runs from source, the header just shows an
+  **UPDATE x.y.z** button and the log says why.
+
+SETTINGS has the two switches: `check_updates` and `auto_install_updates`.
 
 ## One click, start to finish
 
